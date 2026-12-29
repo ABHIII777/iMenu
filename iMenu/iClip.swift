@@ -1,17 +1,14 @@
 import SwiftUI
-import CoreData
 import AppKit
 import Combine
 
 @MainActor
-
-class iClip: NSObject, NSApplicationDelegate {
+class iClip: NSObject {
     
     static let shared = iClip()
     private override init() {
         super.init()
     }
-    
     
     final class OverlayWindow: NSWindow {
         override var canBecomeKey: Bool { true }
@@ -24,9 +21,23 @@ class iClip: NSObject, NSApplicationDelegate {
         let createdAt: Date
     }
     
+    @MainActor
     final class ClipboardStore: ObservableObject {
         @Published var history: [ClipboardItem] = []
         @Published var selectedIndex: Int = 0
+        @Published var query: String = "" {
+            didSet {
+                clampSelection()
+            }
+        }
+        
+        var filteredHistory: [ClipboardItem] {
+            query.isEmpty
+            ? history
+            : history.filter {
+                $0.content.localizedCaseInsensitiveContains(query)
+            }
+        }
         
         private var lastChange = NSPasteboard.general.changeCount
         private var timer: Timer?
@@ -38,35 +49,44 @@ class iClip: NSObject, NSApplicationDelegate {
         }
         
         func start() {
+            timer?.invalidate()
             timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                let pb = NSPasteboard.general
-                
-                if pb.changeCount != lastChange {
-                    self.lastChange = pb.changeCount
-                    
-                    if let str = pb.string(forType: .string) {
-                        DispatchQueue.main.async {
-                            let now = Date()
-                            
-                            if let existingIndex = self.history.firstIndex(where: { $0.content == str }) {
-                                self.history.remove(at: existingIndex)
-                            }
-                            
-                            self.history.insert(
-                                ClipboardItem(content: str, createdAt: now),
-                                at: 0
-                            )
-                            
-                            self.removeExpiredItems()
-                        }
-                    }
+                Task { @MainActor [weak self] in
+                    self?.pollPasteboard()
                 }
             }
         }
         
-        func deleteHistory(_ item : ClipboardItem) {
-            history.removeAll{ $0.id == item.id }
+        private func pollPasteboard() {
+            let pb = NSPasteboard.general
+            guard pb.changeCount != lastChange else { return }
+            lastChange = pb.changeCount
+            
+            guard let str = pb.string(forType: .string) else { return }
+            let now = Date()
+            
+            if let existingIndex = history.firstIndex(where: { $0.content == str }) {
+                history.remove(at: existingIndex)
+            }
+            
+            history.insert(
+                ClipboardItem(content: str, createdAt: now),
+                at: 0
+            )
+            
+            removeExpiredItems()
+            clampSelection()
+        }
+        
+        func copyToPasteboard(_ item: ClipboardItem) {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(item.content, forType: .string)
+        }
+        
+        func deleteHistory(_ item: ClipboardItem) {
+            history.removeAll { $0.id == item.id }
+            clampSelection()
         }
         
         func clearAllHistory() {
@@ -80,17 +100,25 @@ class iClip: NSObject, NSApplicationDelegate {
                 now >= $0.createdAt.addingTimeInterval(retentionDays)
             }
         }
+        
+        func clampSelection() {
+            let count = filteredHistory.count
+            if count == 0 {
+                selectedIndex = 0
+            } else if selectedIndex >= count {
+                selectedIndex = count - 1
+            } else if selectedIndex < 0 {
+                selectedIndex = 0
+            }
+        }
     }
     
     var overlayWindow: NSWindow?
-    
-    var wasHotKeyPressed: Bool = false
-    
-    var globalMonitor: Any?
-    var localMonitor: Any?
     var navigationMonitor: Any?
     
-    var selectedIndex: Int = 0
+    var isOverlayVisible: Bool {
+        overlayWindow?.isVisible == true
+    }
     
     let clipboardStore = ClipboardStore()
     
@@ -98,7 +126,7 @@ class iClip: NSObject, NSApplicationDelegate {
         overlayWindow?.close()
         overlayWindow = nil
         
-        let windowSize = NSSize(width: 360, height: 420)
+        let windowSize = NSSize(width: 380, height: 420)
         
         guard let screen = NSScreen.main else { return }
         let screenFrame = screen.visibleFrame
@@ -135,35 +163,30 @@ class iClip: NSObject, NSApplicationDelegate {
         overlayWindow = window
     }
     
+    func dismissOverlay() {
+        overlayWindow?.orderOut(nil)
+        stopNavigation()
+        NSApp.setActivationPolicy(.accessory)
+    }
+    
     func toggleOverlay() {
-        if self.overlayWindow?.isVisible == true {
-            overlayWindow?.orderOut(nil)
-            stopNavigation()
+        if isOverlayVisible {
+            dismissOverlay()
             return
         }
         
+        clipboardStore.clampSelection()
         createOverlay()
         overlayWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         
         startNavigation()
-    }
-    
-    func handleFlagsChanged(_ event: NSEvent) {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let isHotkeyPressed = flags.contains(.control) && flags.contains(.option)
-        
-        if isHotkeyPressed && !wasHotKeyPressed {
-            toggleOverlay()
-        }
-        
-        wasHotKeyPressed = isHotkeyPressed
     }
     
     func startNavigation() {
         stopNavigation()
         
-        navigationMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown){ [weak self] event in
+        navigationMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             
             switch event.keyCode {
@@ -175,6 +198,18 @@ class iClip: NSObject, NSApplicationDelegate {
                 self.moveSelection(-1)
                 return nil
                 
+            case 36, 76:
+                let items = self.clipboardStore.filteredHistory
+                if self.clipboardStore.selectedIndex < items.count {
+                    self.clipboardStore.copyToPasteboard(items[self.clipboardStore.selectedIndex])
+                }
+                self.dismissOverlay()
+                return nil
+                
+            case 53:
+                self.dismissOverlay()
+                return nil
+                
             default:
                 return event
             }
@@ -182,7 +217,7 @@ class iClip: NSObject, NSApplicationDelegate {
     }
     
     func moveSelection(_ delta: Int) {
-        let count = clipboardStore.history.count
+        let count = clipboardStore.filteredHistory.count
         
         guard count > 0 else { return }
         
@@ -197,16 +232,11 @@ class iClip: NSObject, NSApplicationDelegate {
     }
     
     struct CombinedSearchView: View {
-        @State private var query = ""
         @FocusState private var isFocused: Bool
         @ObservedObject var store: ClipboardStore
     
         var filteredData: [ClipboardItem] {
-            query.isEmpty
-            ? store.history
-            : store.history.filter {
-                $0.content.localizedCaseInsensitiveContains(query)
-            }
+            store.filteredHistory
         }
     
         var body: some View {
@@ -252,7 +282,7 @@ class iClip: NSObject, NSApplicationDelegate {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
                     
-                    TextField("Search clipboard…", text: $query)
+                    TextField("Search clipboard…", text: $store.query)
                         .textFieldStyle(.plain)
                         .focused($isFocused)
                 }
@@ -298,9 +328,7 @@ class iClip: NSObject, NSApplicationDelegate {
                                             item: item.content,
                                             isSelected: index == store.selectedIndex,
                                             onCopy: {
-                                                let pb = NSPasteboard.general
-                                                pb.clearContents()
-                                                pb.setString(item.content, forType: .string)
+                                                store.copyToPasteboard(item)
                                             },
                                             onDelete: {
                                                 store.deleteHistory(item)
