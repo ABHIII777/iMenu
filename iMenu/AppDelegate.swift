@@ -51,20 +51,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var localEventMonitor: Any?
     var navigationMonitor: Any?
     
-    var wasCmdShiftPressed = false
+    var wasCmdOptionPressed = false
     var wasControlOptionPressed = false
     var wasCommandControlPressed = false
 
-    var isClipboardOverlayVisible = false
-
     var standAloneMonitorWindow: NSWindow?
     
-    var windowStreams: [SCWindow: SCStream] = [:]
-    var streamOutputs: [SCWindow: AnyObject] = [:]
-    
-    let ciContext = CIContext()
-    
-    private static let excludedBundleIDs: Set<String> = [
+    nonisolated private static let excludedBundleIDs: Set<String> = [
         "com.apple.finder",
         "com.apple.systempreferences",
     ]
@@ -79,12 +72,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     func applicationWillTerminate(_ notification: Notification) {
-        for stream in windowStreams.values {
-            stream.stopCapture()
-        }
-        windowStreams.removeAll()
-        streamOutputs.removeAll()
-        
         stopNavigation()
         if let monitor = globalEventMonitor {
             NSEvent.removeMonitor(monitor)
@@ -114,31 +101,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let isCommandControlPressed = flags.contains(.command) && flags.contains(.control)
             && !flags.contains(.option)
 
-        if isCmdOptionPressed && !wasCmdShiftPressed {
-            if isClipboardOverlayVisible {
-                iClip.shared.toggleOverlay()
-                isClipboardOverlayVisible = false
+        if isCmdOptionPressed && !wasCmdOptionPressed {
+            if iClip.shared.isOverlayVisible {
+                iClip.shared.dismissOverlay()
             }
             toggleOverlay()
         }
 
         if isControlOptionPressed && !wasControlOptionPressed {
             if overlayWindow.contains(where: { $0.isVisible }) {
-                overlayWindow.forEach { $0.orderOut(nil) }
-                previewWindow?.orderOut(nil)
-                stopNavigation()
-                NSApp.setActivationPolicy(.accessory)
+                dismissWindowSwitcher()
             }
             iClip.shared.toggleOverlay()
-            isClipboardOverlayVisible.toggle()
         }
 
         if isCommandControlPressed && !wasCommandControlPressed {
             toggleStandaloneMonitor()
         }
 
-        wasCmdShiftPressed      = isCmdOptionPressed
-        wasControlOptionPressed = isControlOptionPressed
+        wasCmdOptionPressed      = isCmdOptionPressed
+        wasControlOptionPressed  = isControlOptionPressed
         wasCommandControlPressed = isCommandControlPressed
     }
     
@@ -153,15 +135,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     
+    func dismissWindowSwitcher() {
+        overlayWindow.forEach { $0.orderOut(nil) }
+        previewWindow?.orderOut(nil)
+        stopNavigation()
+        NSApp.setActivationPolicy(.accessory)
+    }
+    
     func toggleOverlay() {
         ensureAuthorization { [weak self] granted in
             guard let self = self, granted else { return }
             
             if self.overlayWindow.contains(where: { $0.isVisible }) {
-                self.overlayWindow.forEach { $0.orderOut(nil) }
-                self.previewWindow?.orderOut(nil)
-                self.stopNavigation()
-                NSApp.setActivationPolicy(.accessory)
+                self.dismissWindowSwitcher()
                 return
             }
             
@@ -208,37 +194,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             ))
         }
 
-        NSApp.activate(ignoringOtherApps: true)
         standAloneMonitorWindow?.orderFront(nil)
-    }
-
-    private func onScreenWindowIDs() -> Set<CGWindowID> {
-        guard let list = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else { return [] }
-
-        return Set(list.compactMap { info -> CGWindowID? in
-            guard
-                let layer = info[kCGWindowLayer as String] as? Int,
-                layer == 0
-            else { return nil }
-
-            guard
-                let alpha = info[kCGWindowAlpha as String] as? Double,
-                alpha > 0.1
-            else { return nil }
-
-            guard
-                let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
-                let width = bounds["Width"],
-                let height = bounds["Height"],
-                width > 100,
-                height > 100
-            else { return nil }
-
-            return info[kCGWindowNumber as String] as? CGWindowID
-        })
     }
     
     func refreshWindowsAndOverlay() {
@@ -256,7 +212,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     !scApp.applicationName.isEmpty,
                     w.frame.width > 120,
                     w.frame.height > 120,
-                    !(nsApp.bundleIdentifier.map {Self.excludedBundleIDs.contains($0)} ?? false)
+                    !(nsApp.bundleIdentifier.map { Self.excludedBundleIDs.contains($0) } ?? false)
                 else { continue }
 
                 windows.append(w)
@@ -267,13 +223,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             Task { @MainActor in
+                guard !entries.isEmpty else { return }
                 self.apps = entries
                 self.selectedIndex = 0
                 self.buildOverlay(from: entries)
                 self.selectedApp = entries.first
                 self.captureSelectedWindowPreview()
                 self.previewWindow?.orderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
+                NSApp.activate()
                 self.navigateWindows()
             }
         }
@@ -380,6 +337,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             case 36, 76:
                 self.commitSelectionAndDismiss()
                 return nil
+            case 53:
+                self.dismissWindowSwitcher()
+                return nil
             default:
                 return event
             }
@@ -432,7 +392,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         guard let nsApp = NSRunningApplication(processIdentifier: entry.app.processID) else { return }
 
-        nsApp.activate(options: [.activateIgnoringOtherApps])
+        nsApp.activate()
 
         if let axWindow = findMatchingAXWindow(for: entry.representativeWindow) {
             AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
@@ -443,11 +403,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func commitSelectionAndDismiss() {
         activateApp()
-        
-        overlayWindow.forEach { $0.orderOut(nil) }
-        previewWindow?.orderOut(nil)
-        stopNavigation()
-        NSApp.setActivationPolicy(.accessory)
+        dismissWindowSwitcher()
     }
     
     
@@ -465,9 +421,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         config.scalesToFit = true
         config.showsCursor = false
 
-        guard let filter = try? SCContentFilter(desktopIndependentWindow: window) else {
-            completion(nil); return
-        }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
 
         Task {
             do {
@@ -486,9 +440,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func captureSelectedWindowPreview() {
         guard let entry = selectedApp else { return }
+        let requestedWindowID = entry.representativeWindow.windowID
+
+        if let previewWindow = self.previewWindow,
+           let host = previewWindow.contentView as? NSHostingView<PreviewView> {
+            host.rootView = PreviewView(image: nil)
+        }
+
         snapshot(of: entry.representativeWindow) { [weak self] image in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self,
+                      self.selectedApp?.representativeWindow.windowID == requestedWindowID else { return }
                 if let previewWindow = self.previewWindow,
                    let host = previewWindow.contentView as? NSHostingView<PreviewView> {
                     host.rootView = PreviewView(image: image)
@@ -506,7 +468,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         guard let screen = NSScreen.main else { return }
         let screenFrame = screen.visibleFrame
-        let previewSize = NSSize(width: 400, height: 300)
+        let previewSize = NSSize(width: 580, height: 390)
         
         let win = NonKeyWindow(
             index: -1,
