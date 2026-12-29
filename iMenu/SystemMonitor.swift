@@ -85,6 +85,7 @@ private func currentBatteryPercent() -> Int? {
 
 struct SystemMonitorBar: View {
     @State private var snapshot = SystemSnapshot.current()
+    @State private var refreshTimer: Timer?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -101,9 +102,17 @@ struct SystemMonitorBar: View {
                 .overlay(Capsule(style: .continuous).strokeBorder(.white.opacity(0.1), lineWidth: 1))
         )
         .onAppear {
-            Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
-                snapshot = SystemSnapshot.current()
+            refreshTimer?.invalidate()
+            snapshot = SystemSnapshot.current()
+            refreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+                Task { @MainActor in
+                    snapshot = SystemSnapshot.current()
+                }
             }
+        }
+        .onDisappear {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
         }
     }
 
@@ -126,6 +135,7 @@ struct SystemMonitorBar: View {
 struct SystemMonitorPanel: View {
     @State private var snapshot = SystemSnapshot.current()
     @State private var memoryHistory: [Int] = []
+    @State private var refreshTimer: Timer?
     private let maxHistoryCount = 60
 
     var body: some View {
@@ -238,8 +248,17 @@ struct SystemMonitorPanel: View {
         .shadow(color: .black.opacity(0.22), radius: 18, x: 0, y: 10)
         .frame(width: 220)
         .onAppear {
+            refreshTimer?.invalidate()
             updateSnapshot()
-            Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in updateSnapshot() }
+            refreshTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
+                Task { @MainActor in
+                    updateSnapshot()
+                }
+            }
+        }
+        .onDisappear {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
         }
     }
 
